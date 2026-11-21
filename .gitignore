@@ -1,0 +1,25 @@
+# Large raw datasets (>100MB exceeds GitHub limits)
+data/*.csv
+data/fraudTest.csv
+
+# LaTeX build artifacts
+*.aux
+*.log
+*.out
+*.synctex.gz
+*.fls
+*.fdb_latexmk
+
+# Python / Jupyter artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.ipynb_checkpoints/
+.pytest_cache/
+.virtual_documents/
+
+# Environment / OS artifacts
+.env
+.DS_Store
+.vscode/
+.idea/

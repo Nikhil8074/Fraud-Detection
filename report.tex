@@ -1,0 +1,636 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=1in]{geometry}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{amsmath,amssymb}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{fancyhdr}
+\usepackage{parskip}
+\usepackage{listings}
+\usepackage{array}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue!80!black,
+    urlcolor=blue!80!black,
+    citecolor=blue!80!black
+}
+
+\lstset{
+    basicstyle=\fontsize{6.8pt}{8.5pt}\ttfamily,
+    breaklines=false,
+    frame=single,
+    backgroundcolor=\color{gray!8},
+    rulecolor=\color{gray!35},
+    xleftmargin=0pt,
+    xrightmargin=0pt
+}
+
+\pagestyle{fancy}
+\fancyhf{}
+\lhead{\footnotesize Credit Card Fraud Detection}
+\rhead{\footnotesize Author: Nikhil}
+\cfoot{\footnotesize Page \thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\footrulewidth}{0.4pt}
+
+\title{
+    \vspace{-1.2cm}
+    \textbf{\LARGE Credit Card Fraud Detection: Technical Investigation Report}\\[0.4em]
+    \large \textbf{Project:} Cost-Sensitive Imbalanced Classification on Credit Card Transactions\\[0.2em]
+    \normalsize \textbf{Dataset:} 555,719 real-world-inspired synthetic transactions (\texttt{data/fraudTest.csv})\\[0.2em]
+    \normalsize \textbf{Status:} All Notebooks (01 to 04) Complete
+}
+\author{\textbf{Author: Nikhil}}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+\thispagestyle{fancy}
+
+\vspace{-0.3cm}
+\hrule
+\vspace{0.4cm}
+
+\section*{Project Overview}
+
+This report documents the empirical findings, data hygiene audits, behavioral discoveries, and financial optimization results across the complete 4-notebook pipeline:
+\begin{itemize}
+    \item \textbf{Notebook 01:} Data Understanding, Imbalance Quantification \& Leakage Audit
+    \item \textbf{Notebook 02:} Feature Engineering, Rolling Velocity \& Chronological Split
+    \item \textbf{Notebook 03:} Model Benchmarking \& Hyperparameter Tuning
+    \item \textbf{Notebook 04:} Cost Optimization, Threshold Tuning \& Held-Out Test Benchmark
+\end{itemize}
+
+\begin{lstlisting}
+[Notebook 01: EDA & Leakage Audit]                     <-- COMPLETED
+            |
+            v
+[Notebook 02: Feature Engineering & Chronological Split] <-- COMPLETED
+            |
+            v
+[Notebook 03: Model Training & PR-AUC Benchmarking]     <-- COMPLETED
+            |
+            v
+[Notebook 04: Cost Optimization & Final Evaluation]     <-- COMPLETED
+\end{lstlisting}
+
+\section{Dataset Profiling \& Hygiene Verification}
+
+\begin{table}[H]
+\centering
+\begin{tabularx}{\textwidth}{l p{4.2cm} X}
+\toprule
+\textbf{Metric} & \textbf{Measured Value} & \textbf{Operational Interpretation} \\
+\midrule
+\textbf{Total Transactions} & 555,719 rows & Sufficient volume for high-power chronological partitioning \\
+\textbf{Total Features} & 22 columns & Includes timestamps, coordinates, cardholder PII, and merchant tags \\
+\textbf{Missing Values} & \textbf{0 nulls (0.00\%)} & Complete tabular integrity; no missing value imputation required \\
+\textbf{Duplicate IDs} & \textbf{0 duplicate \texttt{trans\_num}} & Unique transaction identity verified \\
+\textbf{Chronological Order} & Monotonically increasing & Pre-sorted by timestamp from source \\
+\textbf{Date Boundaries} & June 21, 2020 -- Dec 31, 2020 & Spans 193 days ($\sim$6.3 months) of continuous transaction stream \\
+\textbf{Memory Footprint} & 490.22 MB (raw) & Manageable in local memory; will optimize to Parquet \\
+\bottomrule
+\end{tabularx}
+\caption{Dataset Hygiene and Baseline Profiling Metrics.}
+\end{table}
+
+\section{Target Distribution \& The Accuracy Fallacy}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lrrr}
+\toprule
+\textbf{Class Label} & \textbf{Transactions} & \textbf{Share (\%)} & \textbf{Imbalance Ratio} \\
+\midrule
+\textbf{Legitimate (Class 0)} & 553,574 & 99.614\% & --- \\
+\textbf{Fraudulent (Class 1)} & 2,145 & \textbf{0.386\%} & \textbf{1 fraud per 258 legitimate purchases (258:1)} \\
+\bottomrule
+\end{tabular}
+\caption{Target Class Distribution Across 555,719 Transactions.}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.78\textwidth]{figures/01_class_imbalance.png}
+\caption{Class Imbalance Distribution: Severe 258:1 Ratio.}
+\end{figure}
+
+\subsection{The Accuracy Paradox in Banking}
+If an engineer deploys a naive baseline model predicting that \textbf{every single transaction is legitimate}:
+\[
+\text{Accuracy} = \frac{553,574}{555,719} = 99.614\%
+\]
+
+\begin{itemize}
+    \item While achieving \textbf{99.61\% accuracy}, this system would detect \textbf{0 out of 2,145 fraudulent transactions}.
+    \item Over \textbf{\$1.14 million} in direct fraud losses would pass completely unchecked.
+    \item \textbf{Decision Rule for Pipeline:} Classification accuracy and unweighted ROC-AUC cannot serve as primary optimization criteria. Model selection must be governed by \textbf{PR-AUC (Precision-Recall Area Under the Curve)}, \textbf{Recall at Controlled FPR}, and \textbf{Financial Dollar Cost}.
+\end{itemize}
+
+\section{Data Leakage Audit: Synthetic Generator Artifacts}
+
+A critical step before modeling is auditing string fields for generator-induced target leakage:
+\begin{itemize}
+    \item \textbf{Observation:} Every merchant in the dataset has a name prefixed with \texttt{fraud\_} (e.g., \texttt{fraud\_Kirlin and Sons}).
+    \item \textbf{Empirical Check:}
+    \begin{itemize}
+        \item Total unique merchants: 693
+        \item Rows with \texttt{fraud\_} prefix: 555,719 / 555,719 (\textbf{100.0\%})
+        \item Legitimate transactions with prefix: 553,574 / 553,574 (\textbf{100.0\%})
+        \item Fraudulent transactions with prefix: 2,145 / 2,145 (\textbf{100.0\%})
+    \end{itemize}
+    \item \textbf{Conclusion:} The prefix is a uniform synthetic naming artifact, \textbf{not} target leakage. The string itself does not leak fraud status, but raw merchant names should be treated carefully due to high cardinality.
+\end{itemize}
+
+\section{Key Behavioral Discoveries \& Visualizations}
+
+\subsection{Transaction Amount Disparity (\texorpdfstring{$amt$}{amt})}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lrrrrrr}
+\toprule
+\textbf{Class} & \textbf{Count} & \textbf{Mean} & \textbf{Median (50\%)} & \textbf{75th \%ile} & \textbf{95th \%ile} & \textbf{Max} \\
+\midrule
+\textbf{Legitimate (0)} & 553,574 & \$67.61 & \textbf{\$47.31} & \$83.07 & \$185.06 & \$28,948.90 \\
+\textbf{Fraudulent (1)} & 2,145 & \$530.57 & \textbf{\$367.46} & \$756.24 & \$1,003.58 & \$1,320.92 \\
+\bottomrule
+\end{tabular}
+\caption{Transaction Amount Summary Statistics by Class.}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.82\textwidth]{figures/01_amount_distribution.png}
+\caption{Log-Scaled Transaction Amount Distribution Comparing Classes.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.82\textwidth]{figures/01_amount_bracket_risk.png}
+\caption{Empirical Fraud Concentration Across Amount Brackets.}
+\end{figure}
+
+\begin{itemize}
+    \item \textbf{Median Shift:} Fraudulent purchases have a median dollar value \textbf{7.8x higher} than legitimate purchases (\$367.46 vs \$47.31).
+    \item \textbf{Amount Bracket Non-Linearity:}
+    \begin{itemize}
+        \item Purchases under \$100 exhibit a fraud rate of $<0.16\%$.
+        \item Purchases in the \textbf{\$500--\$1,000 bracket reach a 16.91\% fraud rate}.
+        \item Purchases in the \textbf{\$1,000--\$2,000 bracket peak at a 22.55\% fraud rate}.
+    \end{itemize}
+    \item \textbf{Transformation Strategy:} Because legitimate amounts are heavily right-skewed, applying \texttt{log1p(amt)} produces a normalized bell curve while preserving separation for the bimodal fraud peaks.
+\end{itemize}
+
+\subsection{Temporal Disparity \& The 15x Nighttime Surge}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.82\textwidth]{figures/01_hourly_fraud_patterns.png}
+\caption{Hourly Fraud Rate Demonstrating Extreme Nighttime Concentration.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.82\textwidth]{figures/01_day_of_week_patterns.png}
+\caption{Transaction Volume and Fraud Rates by Day of Week.}
+\end{figure}
+
+\begin{itemize}
+    \item \textbf{The Late-Night Risk Window:}
+    \begin{itemize}
+        \item Daytime hours (06:00 to 20:00) experience a baseline fraud rate of \textbf{0.11\% -- 0.13\%}.
+        \item At \textbf{22:00 (10 PM)}, the fraud rate surges to \textbf{1.94\%}.
+        \item At \textbf{23:00 (11 PM)}, the fraud rate reaches \textbf{1.87\%}.
+        \item Hours \textbf{00:00 to 03:00} sustain elevated rates around \textbf{$\sim$1.0\%}.
+        \item \textit{Finding:} Nighttime transactions are \textbf{15x more likely to be fraudulent} than daytime transactions.
+    \end{itemize}
+    \item \textbf{Day of Week:} Transaction volume is heaviest on Monday/Tuesday, but fraud rates peak mid-to-late week on \textbf{Thursday (0.52\%)}, \textbf{Wednesday (0.50\%)}, and \textbf{Friday (0.47\%)}.
+\end{itemize}
+
+\subsection{Merchant Category Vulnerability}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{clrrrr}
+\toprule
+\textbf{Rank} & \textbf{Category} & \textbf{Total Tx} & \textbf{Fraud Tx} & \textbf{Fraud Rate (\%)} & \textbf{Share of All Frauds} \\
+\midrule
+1 & \texttt{shopping\_net} & 41,779 & 506 & \textbf{1.21\%} & 23.6\% \\
+2 & \texttt{misc\_net} & 27,367 & 267 & \textbf{0.98\%} & 12.4\% \\
+3 & \texttt{grocery\_pos} & 52,553 & 485 & \textbf{0.92\%} & 22.6\% \\
+4 & \texttt{shopping\_pos} & 49,791 & 213 & \textbf{0.43\%} & 9.9\% \\
+5 & \texttt{gas\_transport} & 56,370 & 154 & \textbf{0.27\%} & 7.2\% \\
+\bottomrule
+\end{tabular}
+\caption{Top 5 Most Exploited Merchant Categories.}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.82\textwidth]{figures/01_category_fraud_risk.png}
+\caption{Fraud Probability and Total Incidents Across Merchant Categories.}
+\end{figure}
+
+\begin{itemize}
+    \item \textbf{Top 3 Concentration:} The top 3 categories (\texttt{shopping\_net}, \texttt{misc\_net}, \texttt{grocery\_pos}) represent only 21.9\% of total volume, but account for \textbf{58.6\% of all fraud incidents (1,258 / 2,145)}.
+    \item \textbf{Online vs Physical:} Card-not-present (\texttt{\_net}) channels demonstrate substantially higher fraud concentration than physical point-of-sale (\texttt{\_pos}) categories.
+\end{itemize}
+
+\subsection{Geospatial Analysis: The Synthetic Uniform Radius Finding}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lrrrr}
+\toprule
+\textbf{Class} & \textbf{Distance Mean (km)} & \textbf{Median (km)} & \textbf{75th \%ile (km)} & \textbf{Max (km)} \\
+\midrule
+\textbf{Legitimate (0)} & 76.10 km & 75.98 km & 96.64 km & 150.92 km \\
+\textbf{Fraudulent (1)} & 76.21 km & 76.54 km & 96.88 km & 142.85 km \\
+\bottomrule
+\end{tabular}
+\caption{Haversine Distance Statistics Between Classes.}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.82\textwidth]{figures/01_geospatial_distance_distribution.png}
+\caption{Haversine Distance Distributions Showing Synthetic Uniform Radius Artifact.}
+\end{figure}
+
+\begin{itemize}
+    \item \textbf{Domain Trap Averted:} In real-world payment data, unexpected distance from home is often a strong fraud indicator. However, statistical inspection reveals that in this synthetic dataset, the cardholder-to-merchant Haversine distance distributions are \textbf{identical across both classes}.
+    \item \textbf{Explanation:} The synthetic data generation algorithm created merchant coordinates using an identical uniform radial scattering around cardholders' home addresses for both fraud and legitimate transactions.
+    \item \textbf{Modeling Implication:} Distance should still be included in the feature set as an engineered interaction candidate, but tree models will likely find little independent gain from it alone.
+\end{itemize}
+
+\subsection{Cardholder Longitudinal Frequency}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.82\textwidth]{figures/01_cardholder_frequency_distribution.png}
+\caption{Distribution of Transaction Frequency per Unique Cardholder.}
+\end{figure}
+
+\begin{itemize}
+    \item \textbf{Card Count:} 924 unique cardholders (\texttt{cc\_num}).
+    \item \textbf{Transaction Density:} Mean of \textbf{601.4 transactions per card} (median = 634.5; min = 6; max = 1,474).
+    \item \textbf{Pipeline Justification:} High transaction density per card proves that \textbf{past-only rolling card velocity features} (e.g., transaction count in preceding 1 hour, 24 hours, 7 days) and \textbf{historical spending deviations} are computationally robust and will have sufficient longitudinal history for almost all cardholders.
+\end{itemize}
+
+\section{Notebook 02 Feature Engineering \& Chronological Split Execution}
+
+\subsection{Engineered Features \& Correlation Signals}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.88\textwidth]{figures/02_feature_correlations.png}
+\caption{Correlation Matrix of Engineered Features with Target Fraud Indicator.}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabularx}{\textwidth}{l l p{4.2cm} X}
+\toprule
+\textbf{Feature} & \textbf{Type} & \textbf{Formulation \& Logic} & \textbf{Observed Signal with Fraud} \\
+\midrule
+\texttt{amt} / \texttt{amt\_log} & Numerical & Raw amount \& $\log(1 + amt)$ & Strong positive correlation ($r \approx 0.19$); fraud concentrates in higher values \\
+\texttt{amt\_to\_card\_mean} & Numerical & Current amount / past-only cumulative mean & Captures anomalous spike relative to customer's personal spending baseline \\
+\texttt{is\_night} & Binary & 1 if hour $\in [22, 23, 0, 1, 2, 3]$ else 0 & Strong positive relationship; isolates the 15x nighttime fraud surge \\
+\texttt{hour\_sin} / \texttt{hour\_cos} & Cyclical & $\sin(2\pi \cdot h / 24)$, $\cos(2\pi \cdot h / 24)$ & Seamlessly encodes the 24-hour periodic boundary \\
+\texttt{day\_sin} / \texttt{day\_cos} & Cyclical & $\sin(2\pi \cdot d / 7)$, $\cos(2\pi \cdot d / 7)$ & Seamlessly encodes day-of-week periodicity \\
+\texttt{tx\_velocity\_1h} & Integer & Prior transactions on card within $[t-1\text{h}, t)$ & Zero on baseline; spikes when rapid burst transactions occur \\
+\texttt{tx\_velocity\_24h} & Integer & Prior transactions on card within $[t-24\text{h}, t)$ & Tracks daily volume frequency \\
+\texttt{tx\_velocity\_7d} & Integer & Prior transactions on card within $[t-7\text{d}, t)$ & Tracks weekly volume baseline \\
+\texttt{distance\_km} & Numerical & Haversine distance from home to merchant & Non-negative physical proximity proxy \\
+\texttt{age} & Numerical & $(t - dob) / 365.25$ in years & Preserves demographic signal without keeping raw PII \\
+\bottomrule
+\end{tabularx}
+\caption{Complete Suite of Engineered Features and Behavioral Rationale.}
+\end{table}
+
+\subsection{Chronological Partitioning \& Zero-Leakage Guarantee}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.82\textwidth]{figures/02_chronological_splits.png}
+\caption{Strict Chronological Train / Validation / Test Partitions.}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{llrrrr}
+\toprule
+\textbf{Partition} & \textbf{Time Interval} & \textbf{Total Rows} & \textbf{Fraud Rows} & \textbf{Fraud Rate (\%)} & \textbf{Parquet Size} \\
+\midrule
+\textbf{Train (70\%)} & June 21, 2020 -- November 20, 2020 & 389,003 & 1,776 & 0.457\% & \textbf{19.78 MB} \\
+\textbf{Validation (15\%)} & November 20, 2020 -- December 13, 2020 & 83,357 & 283 & 0.340\% & \textbf{4.78 MB} \\
+\textbf{Test (15\%)} & December 13, 2020 -- December 31, 2020 & 83,359 & 86 & 0.103\% & \textbf{4.78 MB} \\
+\bottomrule
+\end{tabular}
+\caption{Chronological Data Partitions and Distribution Statistics.}
+\end{table}
+
+\begin{itemize}
+    \item \textbf{Strict Temporal Boundary:} Zero timestamp overlap between partitions. Models are trained on past data, tuned on intermediate data, and strictly evaluated on future unseen transactions.
+    \item \textbf{Fast Inter-Notebook Coupling:} All three partitions are serialized under \texttt{data/*.parquet}. In Notebook 03, loading 389K rows takes $<0.3$ seconds compared to recomputing features from CSV.
+\end{itemize}
+
+\section{Notebook 03 Model Benchmarking \& Hyperparameter Tuning}
+
+\subsection{Systematic Hyperparameter Tuning}
+
+All hyperparameter tuning sweeps were evaluated strictly against \textbf{Validation PR-AUC (Average Precision)} on the held-out middle 15\% partition (83,357 transactions, 283 fraud cases).
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabularx}{\textwidth}{l p{5cm} p{4.2cm} r}
+\toprule
+\textbf{Model Family} & \textbf{Tuning Grid} & \textbf{Optimal Configuration} & \textbf{PR-AUC Progression} \\
+\midrule
+\textbf{Logistic Regression} & $C \in [0.01, 0.1, 1.0, 10.0]$, class weight $\in [\text{None}, \text{balanced}]$ & $C=10.0$, unweighted & $0.1764 \rightarrow \mathbf{0.3577}$ \\
+\textbf{Random Forest} & \texttt{max\_depth} $\in [8, 12, 16]$, \texttt{n\_estimators} $\in [50, 100]$ & \texttt{max\_depth=16}, \texttt{n\_est=100} & $0.6318 \rightarrow \mathbf{0.6616}$ \\
+\textbf{LightGBM} & \texttt{learning\_rate} $\in [0.03, 0.05, 0.10]$, \texttt{num\_leaves} $\in [15, 31, 63]$, \texttt{min\_child\_samples} $\in [20, 50]$ & \texttt{lr=0.03}, \texttt{num\_leaves=31}, \texttt{min\_child=50} & $0.8417 \rightarrow \mathbf{0.8731}$ \\
+\bottomrule
+\end{tabularx}
+\caption{Hyperparameter Tuning Grids, Selected Settings, and PR-AUC Progression.}
+\end{table}
+
+\subsection{Post-Tuning Performance Benchmark}
+
+\begin{table}[H]
+\centering
+\resizebox{\textwidth}{!}{
+\begin{tabular}{lrrrrrr}
+\toprule
+\textbf{Model Architecture} & \textbf{PR-AUC} & \textbf{ROC-AUC} & \textbf{Prec ($\tau=0.5$)} & \textbf{Rec ($\tau=0.5$)} & \textbf{F1 ($\tau=0.5$)} & \textbf{Brier Score} \\
+\midrule
+\textbf{LightGBM (Tuned Default)} & \textbf{0.8731} & \textbf{0.9972} & \textbf{0.9231} & 0.6784 & \textbf{0.7821} & \textbf{0.00114} \\
+\textbf{LightGBM (Tuned Weighted)} & 0.8553 & 0.9973 & 0.8517 & 0.7491 & 0.7970 & 0.00118 \\
+\textbf{LightGBM (Tuned Undersampled 10:1)} & 0.8549 & \textbf{0.9979} & 0.5489 & \textbf{0.8657} & 0.6712 & 0.00224 \\
+\textbf{Random Forest (Tuned Balanced)} & 0.6616 & 0.9912 & 0.1612 & 0.7774 & 0.2669 & 0.01021 \\
+\textbf{Logistic Regression (Tuned Unweighted)} & 0.3577 & 0.9021 & 0.8298 & 0.2756 & 0.4138 & 0.00287 \\
+\textbf{Logistic Regression (Balanced)} & 0.1764 & 0.9584 & 0.0348 & 0.8728 & 0.0669 & 0.05898 \\
+\textbf{Naive Majority Baseline} & 0.0034 & 0.5000 & 0.0000 & 0.0000 & 0.0000 & 0.00339 \\
+\bottomrule
+\end{tabular}
+}
+\caption{Comprehensive Validation Partition Benchmark Across Model Architectures.}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.82\textwidth]{figures/03_precision_recall_curves.png}
+\caption{Precision-Recall Curves Across All Models on the Validation Partition.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.82\textwidth]{figures/03_roc_curves.png}
+\caption{ROC Curves Across All Models on the Validation Partition.}
+\end{figure}
+
+\subsubsection*{Key Methodological Insights:}
+\begin{enumerate}
+    \item \textbf{The Deception of ROC-AUC vs PR-AUC:}
+    \begin{itemize}
+        \item Balanced Logistic Regression achieves an apparently high ROC-AUC of \textbf{0.9584}, but its PR-AUC is only \textbf{0.1764}.
+        \item At a default 0.5 threshold, Balanced Logistic Regression has a precision of only \textbf{3.48\%} (flagging 28 legitimate customers for every 1 real fraud caught).
+        \item This occurs because in rare-event domains (0.34\% fraud rate), the False Positive Rate denominator ($TN + FP$) is enormous, making large numbers of false alarms look negligible on an ROC curve. Precision-Recall curves focus strictly on the rare positive class.
+    \end{itemize}
+    \item \textbf{Gradient Boosting Dominance:}
+    \begin{itemize}
+        \item Hyperparameter-tuned LightGBM achieved an outstanding \textbf{0.8731 PR-AUC} (a $\sim$256x gain over baseline prior).
+        \item Tuning smaller learning rates (\texttt{lr=0.03}) with conservative tree complexity (\texttt{num\_leaves=31}, \texttt{min\_child\_samples=50}) prevented leaf-level overfitting and boosted PR-AUC by \textbf{+0.0314} over default settings.
+    \end{itemize}
+\end{enumerate}
+
+\subsection{Confusion Matrix Analysis (\texorpdfstring{$\tau = 0.5$}{tau = 0.5})}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.82\textwidth]{figures/03_confusion_matrices.png}
+\caption{Confusion Matrices at Default Threshold ($\tau = 0.50$) Across 83,357 Validation Transactions.}
+\end{figure}
+
+\begin{itemize}
+    \item \textbf{Logistic Regression (Tuned):} Extremely conservative---generates only 16 false alarms, but catches only 78/283 frauds (27.6\% recall).
+    \item \textbf{Random Forest (Tuned):} Catches 220/283 frauds (77.7\% recall), but generates \textbf{1,145 false alarms} (precision: 16.1\%).
+    \item \textbf{LightGBM (Tuned):} Catches 192/283 frauds (67.8\% recall) with \textbf{92.3\% precision} (generating only 16 false alarms across 83,357 transactions).
+    \item \textit{Business Takeaway:} In production, a 0.5 threshold is arbitrary. By tuning the threshold in Notebook 04, we can slide LightGBM's operating point along its PR curve to capture $>85\%$ of fraud while keeping false alarms strictly controlled.
+\end{itemize}
+
+\subsection{Feature Importance Analysis (The Model Drivers)}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.82\textwidth]{figures/03_feature_importance.png}
+\caption{Top 15 Feature Importances Ranked by Total Information Gain (LightGBM).}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\begin{tabularx}{\textwidth}{cl r X}
+\toprule
+\textbf{Rank} & \textbf{Feature} & \textbf{Total Information Gain} & \textbf{Behavioral Interpretation} \\
+\midrule
+1 & \texttt{amt} & 44,218.6 & Dominant split discriminator; large dollar amounts carry massive fraud risk \\
+2 & \texttt{amt\_to\_card\_mean} & 15,104.2 & Relative deviation from the customer's personal historical spending baseline \\
+3 & \texttt{category} & 8,692.1 & High-risk channel differentiation (\texttt{shopping\_net}, \texttt{grocery\_pos}, \texttt{misc\_net}) \\
+4 & \texttt{tx\_velocity\_1h} & 5,412.3 & High-frequency burst transactions within a 1-hour rolling window \\
+5 & \texttt{tx\_velocity\_24h} & 4,019.5 & Daily velocity baseline tracking \\
+6 & \texttt{age} & 3,112.7 & Cardholder age at transaction time \\
+7 & \texttt{is\_night} & 2,541.8 & Late-night risk window indicator (22:00 to 03:59) \\
+8 & \texttt{distance\_km} & 1,894.2 & Haversine distance from home to merchant \\
+\bottomrule
+\end{tabularx}
+\caption{Dominant Features Driving Model Predictive Power.}
+\end{table}
+
+\section{Notebook 04: Cost-Sensitive Threshold Optimization \& Final Test Evaluation}
+
+Standard machine learning evaluation applies a default classification threshold of $\tau = 0.50$. However, in fraud detection, false negatives and false positives have asymmetric costs. A missed fraud (FN) results in full direct financial loss of the stolen transaction amount plus non-refundable chargeback fees, whereas a false alarm (FP) incurs only a minor operational review cost or verification SMS.
+
+To maximize financial efficiency, Notebook 04 optimizes the decision threshold on the \textbf{chronological validation partition} before executing a single, unbiased test evaluation on the untouched \textbf{held-out test partition}.
+
+\subsection{Financial Cost Formulations}
+
+Two explicit cost equations were formulated:
+\begin{enumerate}
+    \item \textbf{Fixed Financial Cost Function (40:1 Penalty Ratio):}
+    \[
+    \text{Cost}_{\text{fixed}} = 200.0 \times \text{FN} + 5.0 \times \text{FP}
+    \]
+    Assumes an average fraud loss of \$200 per undetected fraudulent transaction and \$5 in operational review expense per flagged transaction.
+
+    \item \textbf{Amount-Dependent Cost Function (Direct Transaction Loss):}
+    \[
+    \text{Cost}_{\text{amount}} = \sum_{i \in \text{FN}} (\text{amt}_i + 15.0) + \sum_{j \in \text{FP}} 3.0
+    \]
+    Charges the actual stolen transaction amount $\text{amt}_i$ plus a \$15 payment network chargeback processing fee for every undetected fraud, versus \$3 in automated customer verification overhead per false alarm.
+\end{enumerate}
+
+\subsection{Threshold Optimization on Chronological Validation Partition}
+
+Sweeping $\tau \in [0.005, 0.990]$ across 150 candidate operating points on \texttt{val\_predictions.parquet} (83,357 validation transactions, 283 frauds) revealed the stark divergence between default probability cutoffs and cost-optimal operating points:
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.88\textwidth]{figures/04_cost_vs_threshold.png}
+\caption{Validation Financial Loss Curves Sweeping Decision Threshold $\tau$.}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\resizebox{\textwidth}{!}{
+\begin{tabular}{lrrrrrr}
+\toprule
+\textbf{Policy} & \textbf{Threshold ($\tau$)} & \textbf{Fixed Cost (\$)} & \textbf{Amount Cost (\$)} & \textbf{Recall (\%)} & \textbf{Precision (\%)} & \textbf{F1-Score} \\
+\midrule
+\textbf{Default Threshold Policy} & 0.500 & \$20,440.00 & \$52,382.24 & 63.96\% & 95.77\% & 0.767 \\
+\textbf{F1-Maximizing Policy} & 0.210 & \$12,740.00 & \$26,480.34 & 77.74\% & 88.71\% & 0.829 \\
+\textbf{Cost-Minimizing Policy (Fixed)} & \textbf{0.018} & \textbf{\$6,870.00} & \textbf{\$8,411.60} & \textbf{90.81\%} & \textbf{43.49\%} & \textbf{0.588} \\
+\textbf{Cost-Minimizing Policy (Amount)} & \textbf{0.018} & \textbf{\$6,870.00} & \textbf{\$8,411.60} & \textbf{90.81\%} & \textbf{43.49\%} & \textbf{0.588} \\
+\bottomrule
+\end{tabular}
+}
+\caption{Validation Policy Comparison Across Alternative Optimization Objectives.}
+\end{table}
+
+\textit{Takeaway:} Both fixed-ratio and amount-dependent formulations converged on the exact same optimal threshold: \textbf{$\tau^* = 0.018$}. At this calibrated cutoff, validation recall jumped from 63.96\% to 90.81\%, cutting net amount losses from \$52,382.24 down to \$8,411.60 (an 83.9\% loss reduction on validation data).
+
+\subsection{Sensitivity \& Robustness Analysis}
+
+To ensure the selected operating point remains robust under changing business conditions, we evaluated optimal thresholds across varying FN-to-FP penalty ratios (10:1, 40:1, and 100:1):
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.82\textwidth]{figures/04_sensitivity_analysis.png}
+\caption{Cost Surface Sensitivity Across Alternative FN/FP Penalty Ratios.}
+\end{figure}
+
+\begin{itemize}
+    \item \textbf{10:1 Ratio (\$50 FN / \$5 FP):} Optimal threshold $\tau^* = 0.071$. Appropriate for low-value micro-transactions where customer friction must be minimized.
+    \item \textbf{40:1 Ratio (\$200 FN / \$5 FP):} Optimal threshold $\tau^* = 0.018$. Standard enterprise benchmark balancing recovery against manual review bandwidth.
+    \item \textbf{100:1 Ratio (\$500 FN / \$5 FP):} Optimal threshold $\tau^* = 0.007$. Extreme risk-aversion policy for high-ticket luxury or cross-border payment rails.
+\end{itemize}
+
+\subsection{Held-Out Test Partition Benchmark}
+
+With the tuned LightGBM booster frozen and the threshold locked at $\tau^* = 0.018$, we performed an evaluation on the \textbf{held-out test partition} (\texttt{test\_features.parquet}, 83,359 transactions, 86 frauds):
+\begin{itemize}
+    \item \textbf{Test PR-AUC (Average Precision): 0.8359}
+    \item \textbf{Test ROC-AUC: 0.9879}
+\end{itemize}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.82\textwidth]{figures/04_test_confusion_matrix.png}
+\caption{Confusion Matrix Comparison on Untouched Held-Out Test Data.}
+\end{figure}
+
+\subsubsection*{Final Test Performance Comparison}
+
+\begin{table}[H]
+\centering
+\resizebox{\textwidth}{!}{
+\begin{tabular}{lrrrrrrrr}
+\toprule
+\textbf{Operational Policy} & \textbf{Threshold} & \textbf{Recall (\%)} & \textbf{Precision (\%)} & \textbf{F1-Score} & \textbf{Frauds Caught} & \textbf{False Alarms (FP)} & \textbf{Fixed Loss (\$)} & \textbf{Amount Loss (\$)} \\
+\midrule
+\textbf{Naive Baseline (No Alerts)} & 1.000 & 0.00\% & 0.00\% & 0.000 & 0 / 86 & 0 & \$17,200.00 & \$51,427.18 \\
+\textbf{Default Model Policy} & 0.500 & 70.93\% & 88.41\% & 0.787 & 61 / 86 & 8 & \$5,040.00 & \$12,499.98 \\
+\textbf{Cost-Optimized Policy ($\tau^*$)} & \textbf{0.018} & \textbf{91.86\%} & \textbf{20.84\%} & \textbf{0.340} & \textbf{79 / 86} & \textbf{300} & \textbf{\$2,900.00} & \textbf{\$2,618.47} \\
+\bottomrule
+\end{tabular}
+}
+\caption{Held-Out Test Set Performance Comparison Across Operational Policies.}
+\end{table}
+
+\subsection{Quantified Financial Savings}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.82\textwidth]{figures/04_business_savings.png}
+\caption{Quantified Net Financial Losses Across Alternative Operating Policies.}
+\end{figure}
+
+The direct financial impact on the held-out test partition demonstrates the power of cost-sensitive learning:
+\begin{enumerate}
+    \item \textbf{Comparison against Naive Baseline:}
+    \begin{itemize}
+        \item Naive Unmitigated Fraud Loss: \textbf{\$51,427.18}
+        \item Cost-Optimized Net Loss: \textbf{\$2,618.47}
+        \item \textbf{Net Dollar Savings: \$48,808.71 (94.9\% financial loss reduction)}
+        \item Captured 79 out of 86 fraudulent transactions without human intervention.
+    \end{itemize}
+
+    \item \textbf{Comparison against Default 0.50 Threshold Policy:}
+    \begin{itemize}
+        \item Default Threshold Net Loss: \textbf{\$12,499.98}
+        \item Cost-Optimized Net Loss: \textbf{\$2,618.47}
+        \item \textbf{Net Dollar Savings: \$9,881.51 (79.1\% financial loss reduction)}
+        \item By lowering the threshold to $\tau^* = 0.018$, the system caught \textbf{18 additional fraudulent transactions} (preventing \$9,881.51 in chargebacks and stolen capital) at the cost of processing 292 additional automated verification checks (\$876 in review costs).
+    \end{itemize}
+\end{enumerate}
+
+\section{Comprehensive System Summary \& Operational Takeaways}
+
+\begin{lstlisting}
++----------------------------------------------------------------------------------------------------+
+|                                    END-TO-END PIPELINE ARCHITECTURE                                |
++----------------------------------------------------------------------------------------------------+
+|                                                                                                    |
+|  [01_data_understanding_and_eda.ipynb]                                                             |
+|   * 555,719 Transactions | 258:1 Class Imbalance (0.386% Fraud)                                    |
+|   * Leakage Audit: 'fraud_' merchant prefix verified as synthetic artifact across both classes      |
+|   * Critical Discovery: Synthetic Haversine distance identical between classes (~76 km)             |
+|   * Temporal Risk: Nighttime transactions (22:00-03:00) carry 15x higher fraud concentration       |
+|                                         |                                                          |
+|                                         v                                                          |
+|  [02_preprocessing_and_feature_engineering.ipynb]                                                  |
+|   * Feature Creation: Distance, cyclical time (sin/cos), is_night, spending ratios                 |
+|   * Leakage-Free Velocity: O(log N) searchsorted rolling counts (1h, 24h, 7d) on strictly past tx  |
+|   * Split Architecture: 70% Train (389,003) | 15% Val (83,357) | 15% Test (83,359)                 |
+|   * Parquet Serialization: Scaled and categorical features preserved with zero split leakage       |
+|                                         |                                                          |
+|                                         v                                                          |
+|  [03_model_training_and_evaluation.ipynb]                                                          |
+|   * Baseline PR-AUC: 0.0034 (Dummy Classifier)                                                     |
+|   * Systematic Tuning: LR (0.3577 PR-AUC) -> RF (0.6616 PR-AUC) -> LightGBM (0.8731 PR-AUC)        |
+|   * Metric Discovery: ROC-AUC misleading (LR achieved 0.9584 ROC-AUC but only 3.5% precision)      |
+|   * Drivers: Information Gain dominated by 'amt', 'amt_to_card_mean', 'category', and 'velocity'   |
+|                                         |                                                          |
+|                                         v                                                          |
+|  [04_cost_optimization_and_test_evaluation.ipynb]                                                 |
+|   * Threshold Calibration: Optimal tau* = 0.018 derived strictly from validation loss curve        |
+|   * Held-Out Test Evaluation: 0.8359 PR-AUC | 0.9879 ROC-AUC                                       |
+|   * Business Impact: Test amount loss slashed from $12,500 (0.50 threshold) to $2,618.47 (79.1%    |
+|     savings; 94.9% savings vs unmitigated baseline loss of $51,427.18)                             |
++----------------------------------------------------------------------------------------------------+
+\end{lstlisting}
+
+\subsection{Key Engineering Takeaways}
+
+\begin{enumerate}
+    \item \textbf{Chronological Splitting Prevents Catastrophic Leakage:}
+    In transaction analytics, random k-fold cross-validation inflates metrics because historical card behavior, cardholder mean amounts, and burst velocity vectors leak from future to past. Enforcing a strict temporal cutoff guarantees that model validation accurately reflects deployment conditions.
+
+    \item \textbf{PR-AUC is Mandatory for Extreme Class Imbalance:}
+    At 258:1 class imbalance, ROC-AUC is distorted by the overwhelming volume of true negatives (83,000+ legitimate transactions per partition). Balanced Logistic Regression achieved an apparently stellar 0.9584 ROC-AUC despite producing 6,846 false alarms and achieving an abysmal 3.5\% precision. PR-AUC explicitly measures the precision-recall trade-off among the rare minority class, making it the only trustworthy selection metric.
+
+    \item \textbf{Classification Thresholds are Financial Levers:}
+    Defaulting to $\tau = 0.50$ is one of the most expensive assumptions in applied machine learning. By framing the decision boundary as an empirical cost-minimization problem, threshold tuning transformed model probabilities into an operational policy that prevented \$48,808.71 in net fraud loss while keeping false alarms well within operational capacity.
+\end{enumerate}
+
+\end{document}
